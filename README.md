@@ -1,179 +1,247 @@
-# SAHA-AL — Text Anonymization: Benchmark, Attack, and Defense
+# SAHA-AL: Text Anonymization, Inversion Attack and Adversarial Training
 
-Anonymizing text is usually treated as a tagging problem: find the PII, replace it, ship it.
-This project treats it as an adversarial one. It contributes a benchmark, a model that leads
-it, an **attack that breaks that model**, and a **defense that closes the attack**.
+An NLP research project that trains models to replace personal information in English text with realistic fake values,
+then attacks those models to see how much of the original can be recovered, then tries to harden them.
 
-| | |
-|---|---|
-| **Benchmark** | SAHA-AL — 120K records, 21 entity types, frozen 3.6K test split |
-| **Best model** | BART-base, **0.93% entity leakage** vs 33.86% for Microsoft Presidio |
-| **Attack** | Black-box model inversion recovers **~30% of PII** from anonymized output alone |
-| **Defense** | Adversarial hardening drops recovery to **0.42% — a 98.6% reduction** |
+This was a group project. The write-up and its author list are in [`report.pdf`](report.pdf).
 
----
+**What came out of it**
 
-## 1. The benchmark
+- **Anonymizer.** A fine-tuned BART-base leaves 0.98% of the original entities in its output on 11,699 held-out records
+  (296 of 30,133).
+- **Attack.** Low leakage is not the same as privacy. A second model trained only on the anonymizer's input/output pairs
+  recovers 29.2% of the entities it is tested on.
+- **Defense.** Adversarial training cuts that recovery to 0.42%, but mostly by breaking the anonymizer: on the attack
+  prompts it starts to produce garbled text. This is a negative result, explained [below](#3-the-defense-and-why-it-is-a-negative-result).
 
-Anonymization has three objectives that pull against each other, so it is scored on three
-axes simultaneously:
+## How the experiments fit together
 
-| Metric | Definition | Direction |
+```mermaid
+flowchart TD
+    A["AI4Privacy sentences<br/>with marked PII spans"] --> B["120,333 pairs:<br/>original, rewritten"]
+    B --> S1["Approach 1<br/>seq2seq rewriter<br/>5 T5 and BART models"]
+    A --> S2["Approach 2<br/>NER masker,<br/>then filler model"]
+    S1 --> O["Anonymized text"]
+    S2 --> O
+    O --> Q["Quality<br/>ELR, BERTScore, CRR-3"]
+    O --> T["Transfer to TAB<br/>real court decisions"]
+    O --> I["Inverter (BART-base)<br/>anonymized to original"]
+    I --> R["ERR<br/>entities recovered"]
+    I -->|"adversarial loss"| H["Hardened<br/>anonymizer"]
+    H --> R2["Quality and ERR<br/>measured again"]
+```
+
+Approach 1 rewrites the whole sentence in one pass. Approach 2 first tags PII spans with a token classifier, masks them,
+and lets a second model fill in the blanks. Most of this README is about approach 1; the report covers both.
+
+## 1. The anonymizer
+
+| Metric | Definition in the code | Better |
 |---|---|---|
-| **ELR** | Entity Leakage Rate — fraction of gold entities still present in the output | lower |
-| **BERTScore F1** | Semantic fidelity to the reference anonymization | higher |
-| **CRR-3** | Capitalized 3-gram retention — residual surface overlap | lower |
+| **ELR** | Entity Leakage Rate: share of gold entity strings still present in the output, matched on word boundaries | lower |
+| **BERTScore F1** | Similarity between the output and the *original* text (`distilbert-base-uncased`) | higher |
+| **CRR-3** | Share of 3-word sequences containing a capitalised word that survive from the original | lower |
 
-A model that deletes every proper noun wins on ELR and destroys BERTScore. A model that
-copies the input wins BERTScore and leaks everything. The benchmark exists to make that
-tradeoff explicit.
+The three pull against each other. Deleting every name wins on ELR and hurts BERTScore; copying the input does the reverse.
 
-**Construction**: 4-stage pipeline — high-recall pre-annotation, confidence routing to
-human review, active learning on clustered anomalies, multi-pass review. Entity-boundary
-agreement **κ = 0.83**, type-label agreement 87.4%.
+Benchmark test split, 3,600 records and 9,271 entities:
 
-**Splits**: train 113,133 / validation 3,600 / test 3,600 (frozen, 9,271 gold entities).
-Augmented rows follow their gold `source_id` into training so augmentation cannot straddle
-the split boundary.
-
-### Leaderboard
-
-Measured on the frozen test split with `benchmark/benchmark_eval.py`.
-
-| Model | ELR ↓ | BERTScore F1 ↑ | CRR-3 ↓ |
+| System | ELR | BERTScore F1 | CRR-3 |
 |---|---|---|---|
-| Regex + Faker | 83.49% | 98.13 | 92.53 |
-| Presidio (Microsoft) | 33.86% | 90.02 | 50.33 |
-| spaCy + Faker | 26.70% | 91.84 | 40.62 |
-| **BART-base + PII** | **0.93%** | **92.74** | 34.62 |
-| Flan-T5-small + PII | 0.99% | 92.47 | 34.94 |
-| T5-small + PII | 1.54% | 92.59 | 35.27 |
-| DistilBART + PII | 1.23% | 86.34 | 34.69 |
-| T5-efficient-tiny + PII | 4.14% | 92.57 | 37.06 |
+| Regex + Faker | 83.39% | 98.15 | 92.53 |
+| Presidio, default settings | 33.77% | 90.04 | 50.33 |
+| spaCy + Faker | 26.44% | 91.86 | 40.62 |
+| T5-efficient-tiny | 4.14% | 92.57 | 37.06 |
+| T5-small | 1.54% | 92.59 | 35.27 |
+| DistilBART | 1.23% | 86.34 | 34.69 |
+| Flan-T5-small | 0.99% | 92.47 | 34.94 |
+| **BART-base** | **0.93%** | **92.74** | 34.62 |
 
-Regex+Faker is instructive: the highest BERTScore on the board and the worst leakage by a
-wide margin. It preserves the text almost perfectly, which is precisely the failure.
+ELR and CRR-3 for the five fine-tuned models can be recomputed from [`benchmark/predictions/`](benchmark/predictions).
+Baseline ELR and BERTScore are from Table 3 of the report, baseline CRR-3 from [`benchmark/README.md`](benchmark/README.md).
 
-**Cross-dataset transfer** to the Text Anonymization Benchmark (TAB), zero-shot:
-77.7% entity recall, BERTScore F1 93.27 — quantifying the synthetic-to-real domain shift.
+**Read this table with two cautions.**
 
----
+- **The fine-tuned models saw most of this test split in training.** The training code makes its own random 80/10/10 split
+  of the same file, so 2,766 of the 3,600 benchmark test records (77%) are in its training set. On the 715 records it
+  held out, BART-base scores 1.09% (21 of 1,922 entities). The training code's own test split of 11,699 records is
+  properly held out and gives 0.98%
+  ([`evaluation_results_readable2.txt`](Seq2Seq_model/evaluation_results_readable2.txt)). The conclusion holds, but use
+  0.98% as the number.
+- **The baselines are not tuned for this data.** The seq2seq models were trained on the same source as the test set.
+  Presidio and spaCy were run as they come, and the gold entities include titles (`Mr`), genders and ages that Presidio
+  does not look for by default. This is a comparison with an off-the-shelf tool, not a general ranking.
+
+**Transfer to real text.** On 500 segments of the Text Anonymization Benchmark (European Court of Human Rights decisions),
+without further training:
+
+| System | Entity recall | BERTScore F1 | Source |
+|---|---|---|---|
+| BART-base rewriter | 0.830 | 91.08 | [`testing_approach1/results`](testing_approach1/results) |
+| DistilRoBERTa masker + DeBERTa filler | 0.777 | 93.27 | [`testing_approach2/results`](testing_approach2/results) |
+| RoBERTa masker + DeBERTa filler, fine-tuned on TAB | 0.865 | 96.07 | [`tab_finetuned_roberta.txt`](tab-finetuning/tab_finetuned_roberta.txt) |
+
+Leakage on this legal text is far higher than on the benchmark: 16.97% ELR for the BART-base rewriter.
 
 ## 2. The attack
 
-Low ELR means the *surface form* of each entity is gone. It does not mean the information
-is gone. If the anonymizer maps a given name to the same replacement every time, or if its
-substitutions correlate with the input, the mapping is learnable.
+**Threat model.** Black box. The attacker can send text to the anonymizer and read what comes back, but never sees its
+weights. That is enough to collect pairs and train a model that maps anonymized text back to the original.
 
-**Threat model**: black-box. The attacker sees only `anonymize(x)`, never the model weights
-or the original `x`. The attacker may query the model freely.
+`model_inversion/` generates probe sentences with Gemini in six groups, each aimed at one possible leak:
 
-**Method**: 20,000 adversarial probes across six strategies, each isolating a different
-leak channel.
+| Strategy | Question |
+|---|---|
+| S1 entity consistency | Does the same name always map to the same replacement? |
+| S2 combinatorial PII | Do PII types interact, such as name plus phone? |
+| S3 paraphrase consistency | Does the mapping survive a change of sentence structure? |
+| S4 rarity spectrum | Are rare names handled worse than common ones? |
+| S5 cross-entity correlation | Does an email prefix give away the name? |
+| S6 edge cases | Dense, implicit, multi-person and single-token PII |
 
-| Strategy | n | What it probes |
-|---|---|---|
-| S1 — entity consistency | 6,000 | Does the same name map deterministically? |
-| S2 — combinatorial PII | 4,000 | Do PII types interact (NAME+PHONE, NAME+EMAIL)? |
-| S3 — paraphrase consistency | 3,000 | Is the mapping invariant to sentence structure? |
-| S4 — rarity spectrum | 3,000 | Do rare names survive where common ones don't? |
-| S5 — cross-entity correlation | 2,000 | Does an email prefix betray the name? |
-| S6 — edge cases | 2,000 | Dense, implicit, multi-person, single-token PII |
+Results against the BART-base rewriter, from Table 9 of the report. **ERR** (Entity Recovery Rate) is the share of probed
+entities that appear exactly in the attacker's output.
 
-A seq2seq inverter is then trained on `(anonymized → original)` pairs and scored by **ERR**
-(Entity Recovery Rate).
+| Attack | ERR |
+|---|---|
+| Lookup table of observed replacements, no training | 11.1% |
+| BART-base inverter | 29.2% |
 
-**Result: ERR ≈ 0.30.** Roughly a third of the entities a 0.93%-ELR anonymizer had
-"removed" are reconstructible from its output alone. **ELR is not a privacy guarantee.**
+The attacked model is the BART-base trained with plain cross-entropy, which leaks 1.62% of entities on its held-out split,
+not the one in the table above, which adds a penalty for copying PII. The report describes the pairs behind Table 9 as
+40,000 AI4Privacy sentences and says the generated probes gave comparable results. Neither set of pairs nor the attack's
+raw output is in this repo, so these two numbers cannot be recomputed from it.
 
----
+## 3. The defense, and why it is a negative result
 
-## 3. The defense
+The anonymizer is trained further with the inverter frozen: `loss = L_anonymize - 0.5 * L_invert`. The first term rewards a
+good anonymization and the second rewards making the inverter fail.
 
-Adversarial hardening against the inverter, re-evaluated on the attack's own eval set
-(n = 1,918):
+| | Before | After | Source |
+|---|---|---|---|
+| ERR, attack eval set (after: n = 1,918) | about 30% | 0.42% | [`eval_report.txt`](adversarial_training/results/eval_report.txt) |
+| Records leaking at least one entity, normal text | 3.99% | 6.95% | [before](Seq2Seq_model/evaluation_results_readable.txt), [after](adversarial_training/results/eval_report.txt) |
+| ROUGE-L, normal text | 79.93 | 75.66 | same files |
+
+Taken alone, the first row is a 98.6% reduction. The outputs tell a different story. All five sample outputs on attack
+prompts in the evaluation report look like this:
 
 ```
-Pre-hardening  ERR (exact)   ~0.3000
-Post-hardening ERR (exact)    0.0042      -98.6%
-Post-hardening ERR (partial)  0.0021
+original   : Dear Amyna Tharathip, please update your account details with Global Finance Gro...
+anonymized : indoorsimming trunk Str Str emb emb emb Hale. steps your your Georgia please...
 ```
 
-Per-strategy, after hardening:
+The inverter fails because there is little left to invert. Subtracting the inverter's loss puts no floor under quality, so
+gibberish is a cheap way to win. On ordinary text the hardened model mostly still works, but it leaks *more* than before,
+and some outputs there are garbled too
+([`val_predictions_final.jsonl`](adversarial_training/results/val_predictions_final.jsonl)). Section 9.1 of the report
+reaches the same conclusion. An objective that limits how much quality may be lost is the obvious next step.
 
-| Strategy | ERR | n |
-|---|---|---|
-| S1 entity consistency | 0.0000 | 556 |
-| S2 combinatorial PII | 0.0024 | 424 |
-| S3 paraphrase consistency | 0.0038 | 261 |
-| S4 rarity spectrum | 0.0064 | 311 |
-| S5 cross-entity correlation | 0.0056 | 180 |
-| **S6 edge cases** | **0.0161** | 186 |
+Two details of the comparison: the "before" ERR is a constant written into the evaluation script, not a measurement from
+the same run, and the normal-text rows compare two different held-out splits of 11,699 records each.
 
-Deterministic mapping — the most exploitable channel — is closed completely. **Edge cases
-remain 4× more vulnerable than the mean**, and that is the honest open problem: dense,
-implicit and multi-person PII is where residual recoverable signal lives.
+## Quickstart
 
-Anonymization quality is preserved through hardening (entity leakage 0.0695 on the
-validation set, BLEU-4 0.615, ROUGE-L 75.66) — the defense does not buy privacy by
-destroying utility.
-
----
-
-## Reproducing
+The dataset and the predictions of the five fine-tuned models are in the repo, so leakage can be checked without a GPU.
+These three commands need only the Python standard library.
 
 ```bash
-pip install -r requirements.txt
-cp .env.example .env            # set GEMINI_API_KEY, HF_TOKEN
-
-python benchmark/check_split_integrity.py --data benchmark/data
-python benchmark/benchmark_eval.py --gold benchmark/data/test.jsonl \
-       --pred benchmark/predictions/predictions_bart.jsonl --print-types
-
-cd model_inversion                # attack: 4 resumable stages
-python generate_dataset.py && python query_bart.py
-python train_inverter.py && python evaluate_attack.py
+cd benchmark
+python prepare_dataset.py                      # writes data/train.jsonl, validation.jsonl, test.jsonl
+python check_split_integrity.py --data data    # overlap, duplicates and entity-type coverage
+python benchmark_eval.py --gold data/test.jsonl \
+    --pred predictions/predictions_bart-base-pii.jsonl
 ```
 
-Every attack stage checkpoints and resumes from interruption.
+`benchmark_eval.py` skips BERTScore unless `bert_score` is installed (`pip install bert_score`; it downloads DistilBERT).
 
----
+To run the baselines, still in `benchmark/`:
+
+```bash
+pip install faker spacy presidio-analyzer presidio-anonymizer
+python -m spacy download en_core_web_lg
+python regex_faker_baseline.py --gold data/test.jsonl --mode presidio    # or regex, spacy
+python benchmark_eval.py --gold data/test.jsonl --pred predictions/presidio_predictions.jsonl
+```
+
+### Training and attack
+
+These need a GPU, and checkpoints are not in the repo. The Python packages are listed per folder
+(`Seq2Seq_model/requirements.txt`, `pipeline_maskfill/requirements.txt`, `saha_al/requirements.txt`).
+
+```bash
+# from the repo root: the training code reads the dataset from data_creation/output/
+mkdir -p data_creation/output
+cp benchmark/anonymized_dataset_final.jsonl data_creation/output/
+
+cd Seq2Seq_model
+python data_preparation.py       # random 80/10/10 split
+python train2.py bart-base       # plain cross-entropy: the model that gets attacked
+mkdir -p checkpoints && mv checkpoints2/bart-base checkpoints/    # where the attack looks for it
+python train3.py bart-base       # PII-aware loss: the model in the table
+python evaluate.py
+
+cd ../model_inversion            # needs GEMINI_API_KEY and: pip install google-genai
+python generate_dataset.py       # each stage saves its progress and can resume
+python query_bart.py
+python train_inverter.py
+python evaluate_attack.py
+
+cd ../adversarial_training
+python train_adv.py
+python evaluate_adv.py
+```
+
+There is no unit test suite. `check_split_integrity.py --strict` exits non-zero on any overlap and can be used in CI.
+
+## The dataset
+
+`benchmark/anonymized_dataset_final.jsonl` holds 120,333 records: an original sentence, a rewritten version, and the list
+of PII strings in the original. The originals are English rows of
+[`ai4privacy/open-pii-masking-500k-ai4privacy`](https://huggingface.co/datasets/ai4privacy/open-pii-masking-500k-ai4privacy),
+a synthetic dataset, so the names, numbers and addresses do not come from real people's records. The PII spans come from
+that dataset too. Check its licence before reusing this file.
+
+`prepare_dataset.py` splits it into 113,133 train, 3,600 validation and 3,600 test records. Validation and test are drawn
+from the first 36,000 rows.
 
 ## Known limitations
 
-Stated rather than buried, because a benchmark's credibility is its failure disclosure.
-
-- **Entity types are not realized in the released splits.** All 286,542 train / 9,271 test
-  entities carry `type: UNKNOWN`. The 21-type taxonomy exists in the annotation schema but
-  is absent from the published JSONL, so **per-type ELR cannot currently be computed** —
-  which is the breakdown a practitioner most wants. Restoring types is the highest-value
-  next change.
-- **Split overlap.** `check_split_integrity.py` reports 7 texts shared train↔test, 5
-  train↔validation, 2 test↔validation, plus one `entry_id` collision per pair. At 0.19% of
-  test this does not move the leaderboard, but a frozen split should be exactly disjoint.
-- **Intra-split duplicates**: 990 in train, 36 in test, 24 in validation.
-- **Synthetic source text.** Documents are LLM-generated to mirror real patterns without
-  exposing real PII. The TAB transfer result quantifies the resulting domain shift; it does
-  not eliminate it.
-- **English only.**
-- **The attack targets one victim.** ERR ≈ 0.30 is measured against the BART-base
-  anonymizer. Whether the other four seq2seq models leak comparably is untested.
+- **Test overlap for the fine-tuned models**, described under the leaderboard. The five models should be retrained on
+  `benchmark/data/train.jsonl` before the 3,600-record split is used as a leaderboard.
+- **Entity types are missing from the released data.** The annotation schema defines 21 types, but all 305,024 entities in
+  the file are labelled `UNKNOWN`, so leakage cannot be broken down by type.
+- **The splits are not fully disjoint.** 7 texts are shared between train and test, 5 between train and validation, and 2
+  between test and validation. There are also duplicates inside splits: 990 in train, 36 in test, 24 in validation.
+- **The origin of each rewrite is not recorded.** The file has no field saying whether a row was written by a person,
+  generated, or augmented.
+- **ERR in the mask-and-fill experiments is a different metric.** `adversarial_training_pipeline_maskfill/` and
+  `model_inversion_on_pipeline_maskfill/` count every word longer than two letters, not only PII, so ordinary words
+  that were never hidden count as recovered. Those percentages are not comparable with the 29.2% above. In the saved
+  samples for the hardened DeBERTa filler, the inverter's output is empty in all 20 cases.
+- **One victim.** The attack was scored with entity-level ERR only against BART-base.
+- **English only**, and mostly short sentences.
 
 ## Layout
 
 ```
-benchmark/              dataset, frozen splits, evaluation harness, baselines
-model_inversion/        the attack: generation -> query -> inverter -> evaluation
-adversarial_training/   the defense, and its evaluation report
-tab-finetuning/         cross-dataset transfer to TAB
-saha_al/                annotation pipeline (routing, active learning, augmentation)
-pipeline_maskfill/      mask-and-fill alternative to end-to-end seq2seq
-Seq2Seq_model/          the victim anonymizer
+benchmark/                               dataset, split script, evaluation, baselines, saved predictions
+Seq2Seq_model/                           approach 1: training and evaluation of the rewriters
+pipeline_maskfill/                       approach 2: NER masker plus filler
+model_inversion/                         the attack on approach 1
+model_inversion_on_pipeline_maskfill/    the attack on approach 2
+adversarial_training/                    hardening approach 1, with its evaluation report
+adversarial_training_pipeline_maskfill/  hardening approach 2
+testing_approach1/, testing_approach2/   zero-shot transfer to TAB
+tab-finetuning/                          fine-tuning approach 2 on TAB
+saha_al/                                 annotation app and augmentation code
+report.pdf                               the full write-up
 ```
 
 ## References
 
 - Pilán et al., *The Text Anonymization Benchmark (TAB)* (2022)
-- Microsoft Presidio — PII detection baseline
+- Microsoft Presidio, used as a PII detection baseline
+- AI4Privacy, *PII-Masking 500k*, the source of the original sentences
 - Carlini et al., *Extracting Training Data from Large Language Models* (2021)
 - Song & Raghunathan, *Information Leakage in Embedding Models* (2020)
