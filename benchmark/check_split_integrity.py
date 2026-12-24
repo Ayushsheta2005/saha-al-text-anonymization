@@ -25,6 +25,10 @@ def norm(rec: dict) -> str:
     return " ".join(rec.get("original_text", "").split()).lower()
 
 
+def record_id(rec: dict):
+    return rec.get("id", rec.get("entry_id"))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default="benchmark/data")
@@ -38,7 +42,7 @@ def main() -> int:
         print(f"{n:<12} {len(rows):>7,} records")
 
     texts = {n: Counter(norm(r) for r in rows) for n, rows in splits.items()}
-    ids = {n: Counter(r.get("entry_id") for r in rows) for n, rows in splits.items()}
+    ids = {n: Counter(i for r in rows if (i := record_id(r)) is not None) for n, rows in splits.items()}
 
     problems = 0
     print()
@@ -48,18 +52,18 @@ def main() -> int:
         pct = 100 * len(shared_text) / max(1, len(splits[b]))
         flag = "  <-- LEAK" if shared_text or shared_id else ""
         print(f"{a:>5} n {b:<11} text={len(shared_text):>4} ({pct:.2f}% of {b})  "
-              f"entry_id={len(shared_id):>4}{flag}")
+              f"id={len(shared_id):>4}{flag}")
         problems += len(shared_text) + len(shared_id)
 
     print()
     for n, c in texts.items():
         dupes = sum(v - 1 for v in c.values() if v > 1)
         if dupes:
+            # Reported, not counted: repeats inside one split are not leakage, and
+            # the frozen test file keeps its 36 so old predictions still line up.
             print(f"{n}: {dupes:,} duplicate original_text within the split")
-            problems += dupes
 
-    # Per-type coverage: a benchmark advertising 21 entity types cannot report
-    # per-type leakage if the frozen split labels everything UNKNOWN.
+    # Per-type leakage cannot be reported while every entity is UNKNOWN.
     print()
     for n, rows in splits.items():
         t = Counter(e.get("type", "UNKNOWN") for r in rows for e in r.get("entities", []))

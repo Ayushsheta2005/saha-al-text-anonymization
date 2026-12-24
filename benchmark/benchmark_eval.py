@@ -2,8 +2,14 @@ import json
 import re
 import argparse
 from collections import Counter
+import os
+import sys
 import warnings
 warnings.filterwarnings("ignore")
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from text_metrics import rate_ci  # noqa: E402
 
 
 def normalize_prediction_text(pred_text):
@@ -39,6 +45,16 @@ def entity_leakage_rate(gold_records, predictions):
 
     elr = leaked / total if total > 0 else 0.0
     return elr * 100, leaked, total, per_type, leaked_per_type
+
+def leaks_per_record(gold_records, predictions):
+    """(leaked, entities) for each record, for resampling."""
+    out = []
+    for g, p in zip(gold_records, predictions):
+        text = normalize_prediction_text(p.get("anonymized_text", ""))
+        ents = g.get("entities", [])
+        out.append((sum(exact_entity_match(e.get("text", ""), text) for e in ents), len(ents)))
+    return out
+
 
 def get_capitalized_ngrams(text, n=3):
     """Extract n-grams where at least one token starts with uppercase."""
@@ -86,7 +102,7 @@ def _patch_bert_score_sent_encode_for_new_transformers():
 
 def calculate_bertscore(gold_records, predictions, model_type="distilbert-base-uncased"):
     """
-    BERTScore F1 computes the semantic similarity of the texts.
+    BERTScore F1 between the output and the original text.
     Pinned model for reproducible benchmarking computations.
     """
     try:
@@ -114,15 +130,18 @@ def calculate_bertscore(gold_records, predictions, model_type="distilbert-base-u
     cands, refs = zip(*paired)
     cands, refs = list(cands), list(refs)
 
+    # Compared with the ORIGINAL text, so copying the input scores close to 100.
     P, R, F1 = score(cands, refs, lang="en", verbose=False, model_type=model_type)
     return F1.mean().item() * 100
 
 def main():
     parser = argparse.ArgumentParser(description="SAHA-AL Benchmark Evaluator")
-    parser.add_argument("--gold", type=str, default="data/test.jsonl", help="Path to gold dataset (e.g. test.jsonl)")
+    parser.add_argument("--gold", type=str, default=os.path.join(HERE, "data", "test.jsonl"),
+                        help="Gold split. Build it first with prepare_dataset.py")
     parser.add_argument("--pred", type=str, required=True, help="Path to predictions JSONL")
     parser.add_argument("--bert-model", type=str, default="distilbert-base-uncased",
                         help="Model to use for BERTScore (e.g., microsoft/deberta-xlarge-mnli)")
+    parser.add_argument("--no-bert", action="store_true", help="Skip BERTScore, which needs a model download")
     parser.add_argument("--print-types", action="store_true", help="Print per-entity-type ELR breakdown")
     parser.add_argument("--summary-file", type=str, default=None,
                         help="Optional JSON file to write evaluation results to")
@@ -172,12 +191,13 @@ def main():
 
     elr, leaked, total_ents, per_type, leaked_per_type = entity_leakage_rate(gold_records, predictions)
     crr_3 = crr3(gold_records, predictions)
-    bert_f1 = calculate_bertscore(gold_records, predictions, model_type=args.bert_model)
+    bert_f1 = None if args.no_bert else calculate_bertscore(gold_records, predictions, model_type=args.bert_model)
+    _, low, high = rate_ci(*zip(*leaks_per_record(gold_records, predictions)))
     
     print("\n" + "="*40)
     print(" SAHA-AL Benchmark Results")
     print("="*40)
-    print(f" Entity Leakage Rate (ELR ↓): {elr:5.2f}% ({leaked}/{total_ents} leaked)")
+    print(f" Entity Leakage Rate (ELR ↓): {elr:5.2f}% ({leaked}/{total_ents} leaked, 95% CI {low:.2f}-{high:.2f})")
     print(f" Contextual Re-ID (CRR-3 ↓):  {crr_3:5.2f}%")
     if bert_f1 is not None:
         print(f" BERTScore (F1 ↑):            {bert_f1:5.2f} (Model: {args.bert_model})")
@@ -199,6 +219,7 @@ def main():
             "predictions": args.pred,
             "records": len(predictions),
             "elr": round(elr, 2),
+            "elr_ci95": [round(low, 2), round(high, 2)],
             "leaked": leaked,
             "total_entities": total_ents,
             "crr_3": round(crr_3, 2),

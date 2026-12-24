@@ -4,7 +4,35 @@ import random
 import re
 from collections import Counter
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+# The first 36,000 rows feed validation and test; the rest go to train. Nothing
+# in the file marks a row as gold or augmented: every row has its own entry_id
+# and empty metadata, so this is only a cutoff by position.
 GOLD_CUTOFF = 36000
+
+
+def text_key(record):
+    return " ".join(record["original_text"].split()).lower()
+
+
+def make_disjoint(train, validation, test):
+    """Drop train and validation rows whose text is already in a later split,
+    and repeats inside each. `test` is returned untouched: it is frozen, and
+    published predictions are aligned to it row by row."""
+    seen = {text_key(r) for r in test}
+
+    def keep_new(rows):
+        out = []
+        for r in rows:
+            k = text_key(r)
+            if k not in seen:
+                seen.add(k)
+                out.append(r)
+        return out
+
+    validation = keep_new(validation)
+    return keep_new(train), validation, test
 
 
 def normalize_entity_type(ent_type):
@@ -29,7 +57,7 @@ def find_non_overlapping_span(text, token, occupied_spans):
         start += 1
 
 
-def prepare_dataset(input_file="anonymized_dataset_final.jsonl", output_dir="data"):
+def prepare_dataset(input_file=os.path.join(HERE, "anonymized_dataset_final.jsonl"), output_dir=os.path.join(HERE, "data")):
     print(f"Reading {input_file}...")
     with open(input_file, "r", encoding="utf-8") as f:
         lines = f.readlines()
@@ -117,7 +145,7 @@ def prepare_dataset(input_file="anonymized_dataset_final.jsonl", output_dir="dat
 
     print(f"\nSplitting dataset via index cutoff (GOLD_CUTOFF = {GOLD_CUTOFF})...")
     gold_entries = all_entries[:GOLD_CUTOFF]
-    augmented_entries = all_entries[GOLD_CUTOFF:]
+    rest_entries = all_entries[GOLD_CUTOFF:]
 
     random.seed(42)
     random.shuffle(gold_entries)
@@ -130,7 +158,10 @@ def prepare_dataset(input_file="anonymized_dataset_final.jsonl", output_dir="dat
     gold_val = gold_entries[train_end:val_end]
     gold_test = gold_entries[val_end:]
 
-    train_split = train_gold + augmented_entries
+    train_split = train_gold + rest_entries
+    before = len(train_split), len(gold_val)
+    train_split, gold_val, gold_test = make_disjoint(train_split, gold_val, gold_test)
+    print(f"Removed {before[0] - len(train_split)} train and {before[1] - len(gold_val)} validation rows (repeats, or text also in a later split)")
 
     os.makedirs(output_dir, exist_ok=True)
 
@@ -147,17 +178,16 @@ def prepare_dataset(input_file="anonymized_dataset_final.jsonl", output_dir="dat
                 f.write(json.dumps(rec) + "\n")
 
     print("\n--- SANITY STATS ---")
-    print(f"Train size: {len(train_split)} ({len(train_gold)} gold + {len(augmented_entries)} augmented)")
-    print(f"Val size:   {len(gold_val)} (gold only)")
-    print(f"Test size:  {len(gold_test)} (gold only)")
+    print(f"Train size: {len(train_split)}")
+    print(f"Val size:   {len(gold_val)}")
+    print(f"Test size:  {len(gold_test)} (frozen)")
 
-    train_ids = set(r["id"] for r in train_split)
-    test_ids = set(r["id"] for r in gold_test)
-    assert len(train_ids & test_ids) == 0, "Leakage detected!"
-    print("[OK] Test set is strictly segregated from train set.")
+    for key in (lambda r: r["id"], text_key):
+        a, b, c = ({key(r) for r in part} for part in (train_split, gold_val, gold_test))
+        assert not (a & b or a & c or b & c), "Leakage detected!"
+    print("[OK] No id or text is shared between splits.")
     print("--------------------\n")
 
-    print("[INFO] Dataset lacks source_id/is_gold metadata; index-based fallback splitting used.")
     print("Dataset preparation complete!")
 
 
