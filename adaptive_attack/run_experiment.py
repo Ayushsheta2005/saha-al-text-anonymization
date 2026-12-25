@@ -10,6 +10,8 @@ trained on the hardened model's own output.
     V1  V0 hardened with  L = L1 - 0.5 * L2  against the frozen A0
     A1  a fresh inverter, same recipe as A0, trained on V1's output
     A2  the same for V0 with random sampling instead of its most likely output
+    M   the same inverter given text with the entities blanked out: what context
+        alone reveals, so anything beyond it came from the substitutes
 
 Every model is a 6M-parameter copy-capable transformer trained from scratch, so
 the numbers are about the method, not about the published BART checkpoints.
@@ -227,12 +229,15 @@ class Rewriter(nn.Module):
     def target_loss(self, src, keep, y):
         """Same value as loss_of(self(...)), without building the full copy
         distribution, which is most of the cost of a training step."""
+        return self.target_nll(src, keep, y)[y[:, 1:] != PAD].mean()
+
+    def target_nll(self, src, keep, y):
         logits, att, g = self.heads(y[:, :-1], self.encode(src, keep), keep)
         t = y[:, 1:]
         gen = torch.log_softmax(logits, -1).gather(2, t[..., None]).squeeze(2).exp()
         copy = (att * (src[:, None, :] == t[..., None])).sum(-1)
         g = g.squeeze(2)
-        return -(g * gen + (1 - g) * copy + 1e-9).log()[t != PAD].mean()
+        return -(g * gen + (1 - g) * copy + 1e-9).log()
 
     def inversion_loss(self, victim, src, anon, back):
         """This model's loss when it reads `victim`'s softmax output instead of
@@ -379,6 +384,65 @@ def generate(a, P, model, sources, path, sample=False):
     return out
 
 
+# ---------------------------------------------------------------- information
+
+def blank(row):
+    """The original with every known entity removed: context, but no substitute."""
+    text = row["orig"]
+    for e in sorted(row.get("all_ents", row["ents"]), key=len, reverse=True):
+        text = text.replace(e, "[X]")
+    return text
+
+
+@torch.no_grad()
+def entity_bits(a, P, model, sources, rows):
+    """Bits the inverter still needs to write the true entities, per record,
+    given the true text so far. Lower means it knows more about them."""
+    model.eval()
+    order = sorted(range(len(rows)), key=lambda i: len(rows[i]["orig"]))
+    out = [0.0] * len(rows)
+    for k in range(0, len(order), a.gen_bs // 2):
+        ix = order[k:k + a.gen_bs // 2]
+        src, y = P.pad([sources[i] for i in ix]), P.pad([rows[i]["orig"] for i in ix], bos=True)
+        nll = model.target_nll(src, src != PAD, y).cpu() / 0.6931
+        for r, i in enumerate(ix):
+            text = rows[i]["orig"]
+            spans = [m.span() for e in rows[i]["ents"] for m in re.finditer(re.escape(e), text)]
+            offsets = P.tok.encode(text).offsets[: P.max_len]
+            out[i] = sum(nll[r, j].item() for j, (b, e) in enumerate(offsets) if any(b < y1 and e > x1 for x1, y1 in spans))
+    return out
+
+
+def mean_ci(values, samples=1000):
+    rng = random.Random(0)
+    boot = sorted(sum(rng.choices(values, k=len(values))) / len(values) for _ in range(samples))
+    return [round(v, 2) for v in (sum(values) / len(values), boot[int(.025 * samples)], boot[int(.975 * samples) - 1])]
+
+
+def lookup_attack(queries, answers, test_rows, test_anon):
+    """No model: remember which name was behind each new word, and vote.
+    Returns the percent of names guessed, and the percent for always answering
+    the most common name."""
+    from collections import Counter, defaultdict
+    new_words = lambda orig, anon: set(re.findall(r"\w+", anon)) - set(re.findall(r"\w+", orig))
+    seen, prior = defaultdict(Counter), Counter()
+    for r, an in zip(queries, answers):
+        if "all_ents" in r:
+            prior[r["ents"][0]] += 1
+            for w in new_words(blank(r), an):
+                seen[w][r["ents"][0]] += 1
+    hit = 0
+    for r, an in zip(test_rows, test_anon):
+        votes = Counter()
+        for w in new_words(blank(r), an):
+            n = sum(seen[w].values())
+            for name, c in seen[w].items():
+                votes[name] += c / n
+        hit += (votes.most_common(1) or prior.most_common(1))[0][0] == r["ents"][0]
+    top = prior.most_common(1)[0][0]
+    return round(100 * hit / len(test_rows), 2), round(100 * sum(r["ents"][0] == top for r in test_rows) / len(test_rows), 2)
+
+
 # ---------------------------------------------------------------- main
 
 LABELS = {"test_natural": "Ordinary sentences, every entity", "test_seen_names": "Probe names the attacker trained on",
@@ -398,6 +462,15 @@ def report(res):
             copy = res["victims"][r["victim"]][t]["copy_attack"]
             out.append(f"| {name.split('_')[0]}{' (frozen)' if 'frozen' in name else ''} | {r['victim']} | {cell(r[t], 'recovered')} | {cell(r[t], 'rebuilt')} | {cell(copy, 'recovered')} |")
         out.append("")
+    b = lambda v: f"{v[0]:.1f} ({v[1]:.1f}–{v[2]:.1f})"
+    out += ["## How much the anonymized text gives away", "",
+            "Bits per text about the true entities, compared with the same attacker trained on text whose entities were blanked out. "
+            "Zero or less means the substitutes were no help to this attacker.", "",
+            "| Attacker | Against | " + " | ".join(LABELS[t] for t in TESTS) + " |", "|---|---|---|---|---|"]
+    for name, r in res["attacks"].items():
+        out.append(f"| {name.split('_')[0]}{' (frozen)' if 'frozen' in name else ''} | {r['victim']} | " + " | ".join(b(r["bits"][t]["given_away"]) for t in TESTS) + " |")
+    out += ["", "## Guessing names without a model", "", "| Anonymizer | Lookup by substitute, % | Always the most common name, % |", "|---|---|---|"]
+    out += [f"| {n} | {v['lookup'][0]:.1f} | {v['lookup'][1]:.1f} |" for n, v in res["victims"].items()] + [""]
     out += ["## How usable the anonymized text is", "", "| Anonymizer | Non-PII words kept, % | Rows keeping under half, % |", "|---|---|---|"]
     out += [f"| {n} | {100 * v['test_natural']['context_kept']:.1f} | {v['test_natural']['under_half_kept_pct']:.1f} |" for n, v in res["victims"].items()]
     return "\n".join(out) + "\n"
@@ -441,6 +514,10 @@ def main():
     tests = [r["orig"] for t in TESTS for r in data[t]]
     gold = [(r["orig"], r["ref"]) for r in data["victim_train"]]
     f = lambda n: a.out / n
+    masked = {t: [blank(r) for r in data[t]] for t in TESTS}
+    M = train(a, P, [(blank(r), r["orig"]) for r in data["attack_train"]], f("M.pt"), a.seed + 4)
+    floor = {t: entity_bits(a, P, M, masked[t], data[t]) for t in TESTS}
+    del M
     res = {"settings": {k: str(v) if isinstance(v, Path) else v for k, v in vars(a).items()}, "victims": {}, "attacks": {}}
 
     def split(outs):
@@ -452,12 +529,15 @@ def main():
 
     def attack(name, inverter, anon_test, victim):
         guess = split(generate(a, P, inverter, [s for t in TESTS for s in anon_test[t]], f(f"{name}_guess.json")))
-        res["attacks"][name] = {"victim": victim, **{t: recovery([(r["ents"], o) for r, o in zip(data[t], anon_test[t])], guess[t]) for t in TESTS}}
+        res["attacks"][name] = {"victim": victim, "bits": {
+            t: {"needed": mean_ci(b := entity_bits(a, P, inverter, anon_test[t], data[t])),
+                "given_away": mean_ci([x - y for x, y in zip(floor[t], b)])} for t in TESTS}, **{t: recovery([(r["ents"], o) for r, o in zip(data[t], anon_test[t])], guess[t]) for t in TESTS}}
 
     def outputs(name, model, sample=False):
         anon_q = generate(a, P, model, q, f(f"{name}_queries.json"), sample)
         anon_t = split(generate(a, P, model, tests, f(f"{name}_test.json"), sample))
         res["victims"][name] = {t: {**quality(data[t], anon_t[t]), "copy_attack": copy_attack([(r["ents"], o) for r, o in zip(data[t], anon_t[t])])} for t in TESTS}
+        res["victims"][name]["lookup"] = lookup_attack(data["attack_train"], anon_q, data["test_seen_names"], anon_t["test_seen_names"])
         return anon_q, anon_t
 
     V0 = train(a, P, gold, f("V0.pt"), a.seed)

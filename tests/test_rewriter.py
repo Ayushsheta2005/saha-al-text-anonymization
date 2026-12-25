@@ -62,3 +62,26 @@ def test_no_sentence_or_held_out_name_is_shared():
     assert not seen & new
     trained = " ".join(r["orig"] for k in ("victim_train", "attack_train") for r in d[k])
     assert not any(n in trained for n in new)
+
+
+def test_blanking_removes_every_entity():
+    assert R.blank({"orig": "Ann Lee and Ann in Oslo", "ents": ["Ann Lee"], "all_ents": ["Ann", "Ann Lee", "Oslo"]}) == "[X] and [X] in [X]"
+
+
+def test_lookup_attack_finds_a_fixed_mapping_and_nothing_in_a_constant_one():
+    pairs = [("Ann", "Eve"), ("Bob", "Tom"), ("Cid", "Max")] * 10
+    rows = [{"orig": f"{n} left", "ents": [n], "all_ents": [n]} for n, _ in pairs]
+    assert R.lookup_attack(rows, [f"{s} left" for _, s in pairs], rows, [f"{s} left" for _, s in pairs]) == (100, 33.33)
+    assert R.lookup_attack(rows, ["Eve left"] * 30, rows, ["Eve left"] * 30) == (33.33, 33.33)
+
+
+def test_entity_bits_count_only_entity_tokens():
+    import argparse
+    rows = [{"orig": "call Ann now", "ents": ["Ann"]}, {"orig": "call now", "ents": ["Ann"]}]
+    P = R.Pairs(R.make_tokenizer(["call Ann now"] * 50, 300), "cpu")
+
+    class Even(torch.nn.Module):            # one bit for every token
+        def target_nll(self, src, keep, y):
+            return torch.full(y[:, 1:].shape, 0.6931)
+    bits = R.entity_bits(argparse.Namespace(gen_bs=4), P, Even(), ["x", "x"], rows)
+    assert bits[0] == pytest.approx(len(P.tok.encode("Ann").ids), abs=1e-3) and bits[1] == 0
