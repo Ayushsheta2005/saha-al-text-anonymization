@@ -28,10 +28,12 @@ def load(monkeypatch, folder, name, argv=()):
 
 @pytest.fixture
 def tiny_bart(tmp_path):
-    from tokenizers import Tokenizer, models, pre_tokenizers
+    from tokenizers import Tokenizer, models, pre_tokenizers, processors
     words = ["<s>", "<pad>", "</s>", "<unk>"] + sorted({w for r in ROWS for k in ("original", "anonymized") for w in r[k].split()})
     t = Tokenizer(models.WordLevel({w: i for i, w in enumerate(words)}, unk_token="<unk>"))
     t.pre_tokenizer = pre_tokenizers.Whitespace()
+    # like BART's own tokenizer, so an empty text is still two tokens
+    t.post_processor = processors.TemplateProcessing(single="<s> $A </s>", special_tokens=[("<s>", 0), ("</s>", 2)])
     transformers.PreTrainedTokenizerFast(tokenizer_object=t, bos_token="<s>", pad_token="<pad>", eos_token="</s>", unk_token="<unk>").save_pretrained(tmp_path / "bart")
     model = transformers.BartForConditionalGeneration(transformers.BartConfig(
         vocab_size=len(words), d_model=16, encoder_layers=1, decoder_layers=1, encoder_attention_heads=2, decoder_attention_heads=2,
