@@ -1,5 +1,5 @@
 datasets
 transformers
-google-generativeai
+google-genai
 tqdm
 python-dotenv
