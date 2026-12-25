@@ -1,0 +1,46 @@
+"""The fast paths in run_experiment.py must equal the slow, obvious versions."""
+import sys
+from pathlib import Path
+
+import pytest
+
+torch = pytest.importorskip("torch")
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "adaptive_attack"))
+import run_experiment as R  # noqa: E402
+
+
+@pytest.fixture
+def setup():
+    torch.manual_seed(0)
+    a, b = R.Rewriter(500, d=32, heads=2).eval(), R.Rewriter(500, d=32, heads=2).eval()
+    src, anon, back = (torch.randint(3, 500, (6, n)) for n in (14, 11, 13))
+    src[3:, 9:] = R.PAD
+    anon[2:, 8:] = R.PAD
+    back[4:, 7:] = R.PAD
+    anon[:, 4] = src[:, 2]      # something to copy
+    back[:, 3] = anon[:, 4]
+    anon[:, 0] = back[:, 0] = R.BOS
+    return a, b, src, anon, back
+
+
+def test_training_loss(setup):
+    m, _, src, y, _ = setup
+    assert torch.allclose(m.target_loss(src, src != 0, y), R.loss_of(m(src, src != 0, y[:, :-1]), y[:, 1:]))
+
+
+def test_inversion_loss_and_its_gradient(setup):
+    victim, inverter, src, anon, back = setup
+    fast = inverter.inversion_loss(victim, src, anon, back)
+    soft = victim(src, src != 0, anon[:, :-1]).exp()
+    slow = R.loss_of(inverter(soft, anon[:, 1:] != 0, back[:, :-1]), back[:, 1:])
+    assert torch.allclose(fast, slow, atol=1e-5)
+    g1, g2 = (torch.autograd.grad(x, victim.emb.weight)[0] for x in (fast, slow))
+    assert g1.abs().sum() > 0 and torch.allclose(g1, g2, atol=1e-5)
+
+
+def test_cached_generation(setup):
+    m, _, src, y, _ = setup
+    with torch.no_grad():
+        full, step = m.decode(y, m.encode(src, src != 0), src, src != 0), m.decode_steps(src, src != 0)
+        cached = torch.stack([step(y[:, i]) for i in range(y.size(1))], 1)
+    assert torch.allclose(full, cached, atol=1e-4)

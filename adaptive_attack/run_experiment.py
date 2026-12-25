@@ -225,6 +225,27 @@ class Rewriter(nn.Module):
         g = g.squeeze(2)
         return -(g * gen + (1 - g) * copy + 1e-9).log()[t != PAD].mean()
 
+    def inversion_loss(self, victim, src, anon, back):
+        """This model's loss when it reads `victim`'s softmax output instead of
+        text. Same value as
+            soft = victim(src, src != PAD, anon[:, :-1]).exp()
+            loss_of(self(soft, anon[:, 1:] != PAD, back[:, :-1]), back[:, 1:])
+        without holding a full distribution per position in both models."""
+        logits, att, g = victim.heads(anon[:, :-1], victim.encode(src, src != PAD), src != PAD)
+        gen, W = torch.softmax(logits, -1), self.emb.weight
+        x = self.add_pos(g * (gen @ W) + (1 - g) * (att @ W[src]))
+        keep = anon[:, 1:] != PAD
+        for b in self.enc:
+            x = b(x, keep[:, None, None, :])
+        logits2, att2, g2 = self.heads(back[:, :-1], self.ne(x), keep)
+        t = back[:, 1:]
+        # probability the victim gave each target word at each output position
+        p = g * gen.gather(2, t[:, None, :].expand(-1, gen.size(1), -1)) + (1 - g) * (att @ (src[:, :, None] == t[:, None, :]).float())
+        copy = (att2 * p.transpose(1, 2)).sum(-1)
+        made = torch.log_softmax(logits2, -1).gather(2, t[..., None]).squeeze(2).exp()
+        g2 = g2.squeeze(2)
+        return -(g2 * made + (1 - g2) * copy + 1e-9).log()[t != PAD].mean()
+
     def forward(self, src, keep, y):
         return self.decode(y, self.encode(src, keep), src, keep)
 
@@ -248,11 +269,9 @@ class Pairs:
         return b
 
 
-def loss_of(logp, y, smoothing=0.0):
-    """Cross-entropy from log-probabilities, with label smoothing."""
-    keep = y != PAD
-    nll = -logp.gather(2, y[..., None]).squeeze(2)[keep].mean()
-    return nll if not smoothing else (1 - smoothing) * nll + smoothing * -logp.mean(-1)[keep].mean()
+def loss_of(logp, y):
+    """Plain cross-entropy from log-probabilities. Used to check the faster losses."""
+    return -logp.gather(2, y[..., None]).squeeze(2)[y != PAD].mean()
 
 
 def fresh(a, seed):
@@ -293,7 +312,8 @@ def train(a, P, pairs, path, seed):
 def harden(a, P, victim_path, inverter, gold, queries, path):
     """The original objective, L = L1 - lam * L2. L1 keeps the victim close to
     the references. L2 is the frozen inverter's loss when it reads the victim's
-    softmax output, so minimising -L2 makes that inverter fail."""
+    softmax output, so minimising -L2 makes that inverter fail. The original also
+    used label smoothing of 0.1, left out here."""
     if path.exists():
         return load(a, path)
     m = load(a, victim_path)
@@ -306,11 +326,9 @@ def harden(a, P, victim_path, inverter, gold, queries, path):
     m.train()
     for i, (q, g) in enumerate(zip(qb, gb)):
         src, y = P.pad([gold[j][0] for j in g]), P.pad([gold[j][1] for j in g], bos=True)
-        l1 = loss_of(m(src, src != PAD, y[:, :-1]), y[:, 1:], 0.1)
+        l1 = m.target_loss(src, src != PAD, y)
         src, anon = P.pad([queries[j][0] for j in q]), P.pad([queries[j][1] for j in q], bos=True)
-        soft = m(src, src != PAD, anon[:, :-1]).exp()
-        back = P.pad([queries[j][0] for j in q], bos=True)
-        l2 = loss_of(inverter(soft, anon[:, 1:] != PAD, back[:, :-1]), back[:, 1:], 0.1)
+        l2 = inverter.inversion_loss(m, src, anon, P.pad([queries[j][0] for j in q], bos=True))
         (l1 - a.lam * l2).backward()
         torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0)
         opt.step(); sch.step(); opt.zero_grad(set_to_none=True)
