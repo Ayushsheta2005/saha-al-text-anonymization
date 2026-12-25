@@ -101,3 +101,8 @@ def test_a_retrain_can_use_the_benchmark_split(tmp_path):
     _load_data_preparation().prepare_from_benchmark(str(tmp_path), str(tmp_path / "out"))
     rows = [json.loads(line) for line in open(tmp_path / "out" / "val.jsonl")]
     assert [r["original_text"] for r in rows] == ["text 1"]
+
+
+def test_training_reads_the_dataset_that_is_in_the_repository():
+    from model_split import _load_data_preparation
+    assert Path(_load_data_preparation().DATASET_PATH).is_file()

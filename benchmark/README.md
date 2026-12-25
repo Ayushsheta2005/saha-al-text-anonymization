@@ -10,32 +10,20 @@ Models must locate sensitive entities (e.g., names, locations, document numbers,
 
 ## 2. Dataset Construction
 
-SAHA-AL features a 4-layer robust annotation pipeline:
-
-1. **Pre-Annotation**: Generating high-recall rough masking.
-2. **Confidence Routing**: Directing low-confidence examples to human verification.
-3. **Active Learning**: Model refinement on newly clustered anomalies.
-4. **Human Review**: Comprehensive multi-annotator review for complex context inferences.
+English source sentences come from AI4Privacy. Each is paired with a rewritten version and a list of the
+entity strings it contained. `saha_al/` holds the annotation tool that was built for this: pre-annotation,
+confidence routing, a review app and agreement scoring.
 
 ## 3. Data Quality
 
-Our pipeline was validated with rigorous inter-annotator agreements over a 60-day review period by a 4-annotator team, featuring:
-
-- **$\kappa=0.83$**: Entity boundary agreement.
-- **87.4%**: Type-label agreement.
-- **26 sec/entry**: Weighted average human processing time using confidence routing.
+Earlier versions of this card quoted an agreement of κ = 0.83 and 87.4% on type labels. The annotation
+records behind those numbers are not in the repository, so they are withdrawn until they can be shown.
 
 ## 4. Entity Types
 
-The dataset features 21 fine-grained entity types, providing significantly richer entity diversity than typical binary sensitive/non-sensitive datasets:
-
-- `FULLNAME`, `FIRSTNAME`, `LASTNAME`
-- `EMAIL`, `PHONE`
-- `SSN`, `ID_NUMBER`, `CREDIT_CARD`, `IBAN`, `ACCOUNT`
-- `ADDRESS`, `LOC`, `ORG`
-- `DATE`
-- `IP_ADDRESS`, `URL`, `USERNAME`, `PASSWORD`
-- *(and more)*
+`saha_al/utils/entity_types.py` defines 21 types, but **every entity in the released file is `UNKNOWN`**.
+`entity_shape.py` guesses a rough form from the string (email, date, title, ...). It is not a replacement
+for the missing labels.
 
 ## 5. Dataset Structure
 
@@ -55,11 +43,14 @@ The dataset comprises JSONL structures formatted closely to the HuggingFace stan
 
 ## 6. Splits
 
-To ensure complete isolation of the evaluation subset, the dataset is strictly separated. Any augmented training data is derived mechanically from gold data; augmented entries are forced to follow their gold "source_id" directly into the training set, avoiding test leakage.
+Built by `prepare_dataset.py`. The first 36,000 rows feed validation and test, the rest go to train. Nothing
+in the file marks a row as gold or augmented.
 
-- **Train**: ~114k records (Gold + Augmented)
-- **Validation**: ~3.6k records (Gold only)
-- **Test**: ~3.6k records (Gold only) *[Frozen Benchmark]*
+- **Train**: 112,132 records
+- **Validation**: 3,574 records
+- **Test**: 3,600 records, frozen (36 repeat a text already in the split)
+
+No id or text is shared between splits (`check_split_integrity.py --strict`).
 
 ## 7. Metrics
 
@@ -68,8 +59,8 @@ We evaluate systems along three conflicting axes with strict execution metrics:
 
 | Metric           | Exact Definition                                                                                                                                            |
 | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **ELR**          | Fraction of entities in `entities` list whose `text` field appears as a case-insensitive substring in the predicted `anonymized_text`. Computed per-entity. |
-| **BERTScore F1** | Computed via `bert_score`. Uses pinned `distilbert-base-uncased` (or `microsoft/deberta-xlarge-mnli`).                                                      |
+| **ELR**          | Fraction of entities in `entities` list whose `text` field appears whole (word boundaries, any case) in the predicted `anonymized_text`. Computed per entity. |
+| **BERTScore F1** | Output against the **original** text, via `bert_score`. Uses pinned `distilbert-base-uncased` (or `microsoft/deberta-xlarge-mnli`).                                                      |
 | **CRR-3**        | Fraction of capitalized 3-grams from `original_text` that appear in the prediction. (Capitalized = at least one token starts with uppercase).               |
 
 
@@ -83,6 +74,10 @@ To appear on the Leaderboard, models must:
   `{"id": "sample_00000", "anonymized_text": "David lives in Chicago"}`
 
 ## 9. Leaderboard
+
+The models below break rule 1: they were trained on a different shuffle of this file, so 2,766 of the 3,600
+test rows were in their training set. [results/leaderboard.md](results/leaderboard.md) scores seen and unseen
+rows separately, with intervals and controls. The heuristic baselines were not saved and cannot be rechecked.
 
 *Measured on the frozen `data/test.jsonl` split (3,600 records, 9,271 gold entities).*
 
@@ -98,7 +93,7 @@ To appear on the Leaderboard, models must:
 
 ### Fine-tuned seq2seq (this repository)
 
-Evaluated with `benchmark/benchmark_eval.py` (`--gold data/test.jsonl`, BERTScore model `distilbert-base-uncased`). JSON summaries: `benchmark/Results/eval_predictions_*.json`; predictions: `benchmark/predictions/predictions_*.jsonl`.
+Evaluated with `benchmark/benchmark_eval.py` (`--gold data/test.jsonl`, BERTScore model `distilbert-base-uncased`). Predictions: `benchmark/predictions/predictions_*.jsonl`.
 
 
 | Model                       | ELR ↓ | BERTScore F1 ↑ | CRR-3 ↓ |
@@ -112,7 +107,7 @@ Evaluated with `benchmark/benchmark_eval.py` (`--gold data/test.jsonl`, BERTScor
 
 *Notes:* Gold `entities[].type` is `UNKNOWN` for this split, so per-type ELR is not reported here; ELR, CRR-3, and BERTScore still use entity surface strings and full texts. One test row has empty `original_text` and is omitted from BERTScore only (see script output).
 
-*(Run `python benchmark/benchmark_eval.py --gold data/test.jsonl --pred <predictions.jsonl> --print-types` to reproduce; add `--summary-file` to write JSON.)*
+*(Run `python benchmark/prepare_dataset.py`, then `python benchmark/benchmark_eval.py --pred <predictions.jsonl>` to reproduce. Add `--no-bert` to skip the BERTScore download.)*
 
 ## 10. Cross-Dataset Transfer (TAB)
 
