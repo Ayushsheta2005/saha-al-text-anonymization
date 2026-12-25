@@ -9,6 +9,7 @@ trained on the hardened model's own output.
     A0  inverter trained on V0's output
     V1  V0 hardened with  L = L1 - 0.5 * L2  against the frozen A0
     A1  a fresh inverter, same recipe as A0, trained on V1's output
+    A2  the same for V0 with random sampling instead of its most likely output
 
 Every model is a 6M-parameter copy-capable transformer trained from scratch, so
 the numbers are about the method, not about the published BART checkpoints.
@@ -372,6 +373,28 @@ def generate(a, P, model, sources, path, sample=False):
 
 # ---------------------------------------------------------------- main
 
+LABELS = {"test_natural": "Ordinary sentences, every entity", "test_seen_names": "Probe names the attacker trained on",
+          "test_new_names": "Probe names it never saw"}
+
+
+def report(res):
+    """results.json as a Markdown page."""
+    a = res["settings"]
+    cell = lambda r, k: f"{r[k]:.1f} ({r[k + '_ci95'][0]:.1f}–{r[k + '_ci95'][1]:.1f})"
+    out = ["# Adaptive attack: results", "", "Made by `python adaptive_attack/run_experiment.py`. " +
+           f"6M-parameter models trained from scratch; {int(a['victim_n']):,} anonymizer rows, {int(a['attack_n']):,} attacker queries, seed {a['seed']}.",
+           "Percent of entities, with 95% intervals from resampling texts. *Rebuilt* means recovered although it was not readable in the anonymized text.", ""]
+    for t in TESTS:
+        out += [f"## {LABELS[t]}", "", "| Attacker | Against | Recovered | Rebuilt | Copying the text gets |", "|---|---|---|---|---|"]
+        for name, r in res["attacks"].items():
+            copy = res["victims"][r["victim"]][t]["copy_attack"]
+            out.append(f"| {name.split('_')[0]}{' (frozen)' if 'frozen' in name else ''} | {r['victim']} | {cell(r[t], 'recovered')} | {cell(r[t], 'rebuilt')} | {cell(copy, 'recovered')} |")
+        out.append("")
+    out += ["## How usable the anonymized text is", "", "| Anonymizer | Non-PII words kept, % | Rows keeping under half, % |", "|---|---|---|"]
+    out += [f"| {n} | {100 * v['test_natural']['context_kept']:.1f} | {v['test_natural']['under_half_kept_pct']:.1f} |" for n, v in res["victims"].items()]
+    return "\n".join(out) + "\n"
+
+
 TESTS = ("test_natural", "test_seen_names", "test_new_names")
 
 
@@ -450,6 +473,7 @@ def main():
         As = train(a, P, list(zip(qs, q)), f("A0s.pt"), a.seed + 3)
         attack("A2_on_V0_sampled_retrained", As, ts, "V0_sampled")
     (a.out / "results.json").write_text(json.dumps(res, indent=2), encoding="utf-8")
+    (a.out / "results.md").write_text(report(res), encoding="utf-8")
     for k, v in res["victims"].items():
         log(k, {t: (v[t]["context_kept"], v[t]["under_half_kept_pct"], v[t]["copy_attack"]["recovered"]) for t in TESTS})
     for k, v in res["attacks"].items():
