@@ -87,7 +87,7 @@ models trained from scratch on a laptop, one seed ([all results](adaptive_attack
 - *Bits given away* is how much better the attacker predicts the true entities than one that sees them
   blanked out. Against the frozen attacker the defence looks total. A retrained one gets more than half of the signal back.
 - **Sampling the substitutes at random beat hardening on both counts**: less given away, less damage to the
-  text. The leak comes from always choosing the same substitute for the same name.
+  text. A likely reason is that sampling stops the same name from always getting the same substitute.
 - Exact recovery is close to chance in this replica even before hardening, so that row alone proves little.
   The bits and the lookup table were added after seeing that.
 - No attacker rebuilt a name it had not seen in training. The replica does not reproduce the 29%, and says
