@@ -39,11 +39,7 @@ CONSISTENCY_REPORT_FILE = os.path.join(OUTPUT_DIR, "consistency_report.json")
 
 # ── Gemini API ─────────────────────────────────────────────────────────────
 GEMINI_API_KEY  = os.environ.get("GEMINI_API_KEY", "")
-if not GEMINI_API_KEY:
-    raise RuntimeError(
-        "GEMINI_API_KEY is not set. Export it or put it in .env -- never hardcode it. "
-        "An earlier revision of this file had the key inline; it has been revoked."
-    )
+# Needed only to generate new probes; generate_dataset.py checks for it.
 GEMINI_MODEL    = "gemini-2.5-flash"
 GEMINI_TEMP     = 0.92          # high creativity — diverse sentences
 GEMINI_MAX_TOKENS = 8192        # raised: 2.5-flash uses tokens for thinking BEFORE output
@@ -56,7 +52,7 @@ RPD_LIMIT       = 10_000        # requests/day per key
 BATCH_SIZE          = 15        # sentences per Gemini call (raised for throughput)
 MAX_PARALLEL_WORKERS = 12       # concurrent threads
 TOTAL_TARGET        = 40_000    # total sentences to generate (doubled)
-EVAL_FRACTION       = 0.05      # 5% held out for attack evaluation
+EVAL_FRACTION       = 0.15      # share of probe NAMES held out (see probe_split.py)
 
 # ── BART model (victim) ────────────────────────────────────────────────────
 # Points to the CE-loss checkpoint (checkpoints/ folder)

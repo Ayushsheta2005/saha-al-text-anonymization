@@ -42,6 +42,7 @@ HF_REPO_ID   = f"{HF_USER}/model-inversion-adversarial"
 HF_REPO_TYPE = "dataset"
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from probe_split import probe_split
 from config import (
     GEMINI_API_KEY, GEMINI_MODEL, GEMINI_TEMP, GEMINI_MAX_TOKENS,
     RPM_LIMIT, RPD_LIMIT,
@@ -1018,6 +1019,8 @@ def process_batch_task(
     eval_sentence_ids: set,
 ) -> int:
     """Process one batch task. Returns number of sentences successfully written."""
+    if not GEMINI_API_KEY:
+        raise RuntimeError("GEMINI_API_KEY is not set. Export it or put it in .env, never in the code.")
     strategy       = task["strategy"]
     probe_meta     = task.get("probe_name_meta")
     combo_type     = task.get("combo_type")
@@ -1068,11 +1071,9 @@ def process_batch_task(
             for raw in parsed:
                 if not isinstance(raw, dict) or not raw.get("sentence", "").strip():
                     continue
-                # Determine train/eval split (5% eval)
                 entry_id = str(uuid.uuid4())
-                split = "eval" if entry_id in eval_sentence_ids else (
-                    "eval" if random.random() < EVAL_FRACTION else "train"
-                )
+                split = probe_split((probe_meta or {}).get("name"), group_id, raw.get("probe_entity"),
+                                    raw["sentence"], eval_fraction=EVAL_FRACTION)
                 enriched = enrich_entry(
                     raw=raw,
                     strategy=strategy,

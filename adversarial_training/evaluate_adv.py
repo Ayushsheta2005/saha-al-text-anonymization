@@ -42,9 +42,12 @@ from torch.utils.data import DataLoader
 from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
 from tqdm import tqdm
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "adaptive_attack"))
+from attack_metrics import contains, probe_recovery  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from checkpoints_io import load_weights  # noqa: E402
 from config import (
-    VICTIM_MODEL_NAME, INVERTER_MODEL_NAME, INVERTER_CHECKPOINT,
+    VICTIM_CHECKPOINT, VICTIM_MODEL_NAME, INVERTER_MODEL_NAME, INVERTER_CHECKPOINT,
     ADV_CHECKPOINT_DIR,
     NORMAL_VAL, ADV_EVAL_FILE,
     LOGS_DIR, RESULTS_DIR,
@@ -158,10 +161,16 @@ def compute_rouge(preds, refs) -> dict:
 # Entity Leakage Rate
 # ─────────────────────────────────────────────────────────────────────────────
 
+def entity_leakage_per_entity(predictions: list, entity_texts_list: list) -> float:
+    """Leaked entities / entities, the same rule as the benchmark's ELR."""
+    pairs = [contains(e, p) for p, es in zip(predictions, entity_texts_list) for e in es if e.strip()]
+    return round(sum(pairs) / max(len(pairs), 1), 4)
+
+
 def entity_leakage_rate(predictions: list, entity_texts_list: list) -> float:
     """
-    Fraction of predictions that contain at least one original PII entity string.
-    A good anonymizer should score 0.0 here.
+    Fraction of ROWS that contain at least one original PII entity string.
+    Not comparable with the benchmark's ELR, which is per entity.
     """
     leaked = 0
     total  = 0
@@ -188,50 +197,22 @@ def entity_recovery_rate(
 
     A LOWER post-hardening ERR means the adversarial training worked.
     """
-    exact = partial = total = 0
-    for pred, orig, entity in zip(predictions, originals, probe_entities):
-        if not entity:
-            continue
-        total += 1
-        if entity in pred:
-            exact += 1
-        elif any(part in pred for part in entity.split() if len(part) > 2):
-            partial += 1
-    if total == 0:
-        return {"exact": 0.0, "partial": 0.0, "total": 0}
-    return {
-        "exact":   round(exact   / total, 4),
-        "partial": round(partial / total, 4),
-        "total":   total,
-    }
+    return probe_recovery(predictions, probe_entities)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Model loading helpers
 # ─────────────────────────────────────────────────────────────────────────────
 
-def load_hardened_model(device):
-    logger.info("Loading adversarially hardened victim from: %s", ADV_BEST_MODEL)
+def load_victim(path, device):
+    logger.info("Loading anonymizer from: %s", path)
     tokenizer = AutoTokenizer.from_pretrained(VICTIM_MODEL_NAME)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
-
-    model = AutoModelForSeq2SeqLM.from_pretrained(
-        VICTIM_MODEL_NAME, torch_dtype=torch.float32
-    )
-    if not os.path.exists(ADV_BEST_MODEL):
-        raise FileNotFoundError(
-            f"Adversarial checkpoint not found: {ADV_BEST_MODEL}\n"
-            "Run train_adv.py first."
-        )
-    ckpt  = torch.load(ADV_BEST_MODEL, map_location="cpu", weights_only=False)
-    state = ckpt.get("model_state_dict", ckpt)
-    state = {k.replace("module.", ""): v for k, v in state.items()}
-    model.load_state_dict(state, strict=False)
-    model = model.to(device)
-    model.eval()
-    logger.info("  Hardened model loaded (step=%d)", ckpt.get("global_step", -1))
-    return model, tokenizer
+    model = AutoModelForSeq2SeqLM.from_pretrained(VICTIM_MODEL_NAME, torch_dtype=torch.float32)
+    ckpt = load_weights(model, path, torch)
+    logger.info("  Loaded (step=%s)", ckpt.get("global_step", "?"))
+    return model.to(device).eval(), tokenizer
 
 
 def load_frozen_inverter(device, tokenizer):
@@ -239,13 +220,7 @@ def load_frozen_inverter(device, tokenizer):
     inverter = AutoModelForSeq2SeqLM.from_pretrained(
         INVERTER_MODEL_NAME, torch_dtype=torch.float32
     )
-    if os.path.exists(INVERTER_CHECKPOINT):
-        ckpt  = torch.load(INVERTER_CHECKPOINT, map_location="cpu", weights_only=False)
-        state = ckpt.get("model_state_dict", ckpt)
-        state = {k.replace("module.", ""): v for k, v in state.items()}
-        inverter.load_state_dict(state, strict=False)
-    else:
-        logger.warning("Inverter checkpoint not found — using pretrained weights.")
+    load_weights(inverter, INVERTER_CHECKPOINT, torch)
     for param in inverter.parameters():
         param.requires_grad_(False)
     inverter = inverter.to(device)
@@ -351,6 +326,7 @@ def eval_normal(model, tokenizer, device) -> dict:
         "rouge2":            rouge["rouge2"],
         "rougeL":            rouge["rougeL"],
         "entity_leakage_rate": elr,
+        "entity_leakage_per_entity": entity_leakage_per_entity(all_preds, all_entity_texts),
         "sample_predictions": [
             {"original": o, "prediction": p, "reference": r}
             for o, p, r in zip(all_originals[:10], all_preds[:10], all_refs[:10])
@@ -372,17 +348,19 @@ def eval_normal(model, tokenizer, device) -> dict:
 # ─────────────────────────────────────────────────────────────────────────────
 
 @torch.no_grad()
-def eval_adversarial(hardened_model, inverter, tokenizer, device) -> dict:
+def eval_adversarial(victim, inverter, tokenizer, device, label) -> dict:
     """
     Pipeline:
       original_text ──► Hardened BART ──► new_anonymized_text (generated)
       new_anonymized_text ──► Frozen Inverter ──► inverter_prediction
       Measure ERR: did the inverter recover the probe entity?
 
-    A lower ERR than the pre-hardening baseline (~30%) means success.
+    Run for the original and the hardened model on the same rows, so the change
+    is measured and not compared with a number from another run. The inverter is
+    fixed: this says nothing about an attacker who retrains (adaptive_attack/).
     """
     logger.info("=" * 60)
-    logger.info("PART B: Adversarial robustness (inverter eval set)")
+    logger.info("PART B: Fixed inverter against the %s model", label)
     logger.info("=" * 60)
 
     adv_data = load_jsonl(ADV_EVAL_FILE)
@@ -432,7 +410,7 @@ def eval_adversarial(hardened_model, inverter, tokenizer, device) -> dict:
         orig_mask     = batch["attention_mask"].to(device)
 
         # Step 1: Hardened BART anonymizes the original
-        new_anon_ids = hardened_model.generate(
+        new_anon_ids = victim.generate(
             input_ids=orig_ids,
             attention_mask=orig_mask,
             max_length=MAX_TARGET_LENGTH,
@@ -502,6 +480,8 @@ def eval_adversarial(hardened_model, inverter, tokenizer, device) -> dict:
         "n_samples":          len(all_originals),
         "err_exact":          err_overall["exact"],
         "err_partial":        err_overall["partial"],
+        "err_copy_attack":    probe_recovery(all_new_anonymized, all_probe_entities)["exact"],
+        "empty_guesses":      sum(not p.strip() for p in all_inverter_preds),
         "err_by_strategy":    err_by_strategy,
         "err_by_rarity":      err_by_rarity,
         "sample_pairs": [
@@ -518,11 +498,8 @@ def eval_adversarial(hardened_model, inverter, tokenizer, device) -> dict:
         ],
     }
 
-    logger.info("  Post-hardening ERR (exact)  : %.4f  (pre-hardening baseline: ~0.30)", err_overall["exact"])
-    logger.info("  Post-hardening ERR (partial): %.4f", err_overall["partial"])
-    logger.info("  ERR reduction (exact)       : %.4f (%+.1f%%)",
-                0.30 - err_overall["exact"],
-                (0.30 - err_overall["exact"]) / 0.30 * 100)
+    logger.info("  %s model: ERR exact %.4f, partial %.4f, copying the input %.4f, empty guesses %d", label,
+                err_overall["exact"], err_overall["partial"], results["err_copy_attack"], results["empty_guesses"])
     logger.info("  Per-strategy breakdown:")
     for s, e in sorted(err_by_strategy.items()):
         logger.info("    %-35s exact=%.4f partial=%.4f (n=%d)", s, e["exact"], e["partial"], e["total"])
@@ -537,10 +514,11 @@ def eval_adversarial(hardened_model, inverter, tokenizer, device) -> dict:
 # Report writer
 # ─────────────────────────────────────────────────────────────────────────────
 
-def write_report(normal_results: dict, adv_results: dict):
+def write_report(normal_results: dict, before: dict, adv_results: dict):
     report = {
         "generated_at":    datetime.now().isoformat(),
         "normal_val":      normal_results,
+        "adversarial_before": before,
         "adversarial_val": adv_results,
     }
     with open(RESULTS_JSON, "w") as f:
@@ -565,7 +543,8 @@ def write_report(normal_results: dict, adv_results: dict):
     lines.append(f"  ROUGE-1         : {nr['rouge1']}")
     lines.append(f"  ROUGE-2         : {nr['rouge2']}")
     lines.append(f"  ROUGE-L         : {nr['rougeL']}")
-    lines.append(f"  Entity Leakage  : {nr['entity_leakage_rate']:.4f}  (lower = better)")
+    lines.append(f"  Rows with a leak: {nr['entity_leakage_rate']:.4f}")
+    lines.append(f"  Entities leaked : {nr['entity_leakage_per_entity']:.4f}  (same rule as the benchmark's ELR)")
 
     lines.append("\n  Sample predictions:")
     for s in nr["sample_predictions"][:5]:
@@ -579,10 +558,10 @@ def write_report(normal_results: dict, adv_results: dict):
     lines.append(f"  Samples                     : {ar['n_samples']}")
     lines.append(f"  Post-hardening ERR (exact)  : {ar['err_exact']:.4f}")
     lines.append(f"  Post-hardening ERR (partial): {ar['err_partial']:.4f}")
-    lines.append(f"  Pre-hardening baseline      : ~0.3000  (30% from attack)")
-    reduction = 0.30 - ar['err_exact']
-    lines.append(f"  ERR reduction (exact)       : {reduction:+.4f}  ({reduction/0.30*100:+.1f}%)")
-
+    lines.append(f"  Pre-hardening ERR (exact)   : {before['err_exact']:.4f}  (same rows, same inverter)")
+    lines.append(f"  Copying the anonymized text : {before['err_copy_attack']:.4f} before, {ar['err_copy_attack']:.4f} after")
+    lines.append(f"  Empty inverter outputs      : {before['empty_guesses']} before, {ar['empty_guesses']} after")
+    lines.append("  The inverter is fixed. See adaptive_attack/ for one that retrains.")
     lines.append("\n  Per-strategy ERR (exact):")
     for s, e in sorted(ar["err_by_strategy"].items()):
         lines.append(f"    {s:<40} {e['exact']:.4f}  (n={e['total']})")
@@ -617,18 +596,19 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     logger.info("Evaluation device: %s", device)
 
-    hardened_model, tokenizer = load_hardened_model(device)
-    inverter                  = load_frozen_inverter(device, tokenizer)
+    hardened, tokenizer = load_victim(ADV_BEST_MODEL, device)
+    inverter = load_frozen_inverter(device, tokenizer)
+    normal_results = eval_normal(hardened, tokenizer, device)
+    after = eval_adversarial(hardened, inverter, tokenizer, device, "hardened")
 
-    normal_results = eval_normal(hardened_model, tokenizer, device)
-
+    del hardened
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
-    adv_results = eval_adversarial(hardened_model, inverter, tokenizer, device)
-
-    write_report(normal_results, adv_results)
+    original, _ = load_victim(VICTIM_CHECKPOINT, device)
+    before = eval_adversarial(original, inverter, tokenizer, device, "original")
+    write_report(normal_results, before, after)
 
 
 if __name__ == "__main__":

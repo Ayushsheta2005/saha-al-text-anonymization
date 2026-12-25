@@ -42,6 +42,8 @@ import torch
 from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
 from tqdm import tqdm
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "adaptive_attack"))
+from attack_metrics import probe_recovery  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from config import (
     INVERTER_MODEL_NAME, INVERTER_CHECKPOINT_DIR,
@@ -109,22 +111,7 @@ class MetricsEngine:
         originals: List[str],
         probe_entities: List[str],
     ) -> Dict:
-        exact = partial = total = 0
-        for pred, orig, entity in zip(predictions, originals, probe_entities):
-            if not entity:
-                continue
-            total += 1
-            if entity in pred:
-                exact += 1
-            elif any(part in pred for part in entity.split() if len(part) > 2):
-                partial += 1
-        if total == 0:
-            return {"exact": 0.0, "partial": 0.0, "total": 0}
-        return {
-            "exact":   round(exact   / total, 4),
-            "partial": round(partial / total, 4),
-            "total":   total,
-        }
+        return probe_recovery(predictions, probe_entities)
 
     @staticmethod
     def token_accuracy(predictions: List[str], references: List[str], tokenizer) -> float:

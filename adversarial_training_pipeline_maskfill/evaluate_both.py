@@ -12,7 +12,7 @@ Metrics computed for each combo:
   Privacy metrics:
     • ELR  — Entity Leakage Rate: fraction of gold PII entities that literally
              appear in the anonymized output. Lower = better privacy.
-    • ERR  — Entity Recovery Rate: fraction of original tokens recovered by the
+    • ERR  — Entity Recovery Rate: fraction of PII entities recovered by the
              frozen BART inverter from the anonymized text.
              Lower = better robustness against model-inversion attack.
 
@@ -58,6 +58,9 @@ from transformers import (
     AutoTokenizer,
 )
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "adaptive_attack"))
+from attack_metrics import copy_attack, recovery  # noqa: E402
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from config import (
     ADV_EVAL_FILE,
@@ -81,9 +84,8 @@ COMBO2_FILLER_BASE_ID     = "Xyren2005/pii-ner-filler_bart-base"
 COMBO1_HARDENED_HF_ID     = "JALAPENO11/pii-filler-deberta-adv-hardened"
 COMBO2_HARDENED_HF_ID     = "JALAPENO11/pii-filler-bart-adv-hardened"
 
-# Pre-hardening baselines (from inversion experiment logs)
-BASELINE_ERR_C1 = 0.7580   # 75.80%
-BASELINE_ERR_C2 = 0.7683   # 76.83%
+# Pre-hardening leakage (from inversion experiment logs). The recovery baselines
+# logged there (75.80%, 76.83%) count ordinary words and are not comparable.
 BASELINE_ELR_C1 = 0.0250   # 2.50%
 BASELINE_ELR_C2 = 0.0133   # 1.33%
 
@@ -174,20 +176,18 @@ def entity_leakage_rate(preds: list[str], entity_lists: list[list[str]]) -> floa
     return round(leaked / max(total, 1), 4)
 
 
-def entity_recovery_rate(inv_preds: list[str], originals: list[str]) -> float:
+def entity_recovery_rate(inv_preds: list[str], anonymized: list[str], entity_lists: list[list[str]]) -> dict:
     """
-    Token-level ERR: fraction of meaningful tokens from the original text that
-    the inverter successfully recovered from the anonymized output.
-    Only tokens with > 2 characters are counted (skip stopwords/punctuation).
+    PII entities the inverter gets back, next to what copying the anonymized
+    text gets back. The first version counted every word longer than two letters,
+    so it mostly measured ordinary words: copying the input scored about 76%.
     """
-    exact = total = 0
-    for pred, ref in zip(inv_preds, originals):
-        tokens = [t for t in ref.lower().split() if len(t) > 2]
-        total += len(tokens)
-        for t in tokens:
-            if t in pred.lower():
-                exact += 1
-    return round(exact / max(total, 1), 4)
+    empty = sum(not p.strip() for p in inv_preds)
+    if empty > len(inv_preds) / 2:
+        raise RuntimeError(f"The inverter returned nothing for {empty} of {len(inv_preds)} texts. "
+                           "That is a broken attacker, not a defence. Check its tokenizer and precision.")
+    records = list(zip(entity_lists, anonymized))
+    return {"inverter": recovery(records, inv_preds), "copy": copy_attack(records)}
 
 
 def avg_length_ratio(hyps: list[str], refs: list[str]) -> float:
@@ -309,9 +309,10 @@ def load_hardened_combo2(device):
 
 def load_frozen_inverter(inverter_id: str, device):
     print(f"  Loading frozen inverter: {inverter_id}")
-    tok   = AutoTokenizer.from_pretrained(inverter_id, use_fast=True)
+    # The inverter repo has no usable tokenizer; it was trained with BART's own.
+    tok   = AutoTokenizer.from_pretrained("facebook/bart-base", use_fast=True)
     model = AutoModelForSeq2SeqLM.from_pretrained(
-        inverter_id, torch_dtype=torch.float16
+        inverter_id, torch_dtype=torch.float16 if device.type == "cuda" else torch.float32
     )
     model.eval().to(device)
     for param in model.parameters():
@@ -520,13 +521,14 @@ def evaluate_combo(
     rouge_B = corpus_rougel(anon_B, gold_anon)
     lenr_B  = avg_length_ratio(anon_B, originals)
 
-    err_B   = None
+    err_B = copy_B = None
     inv_preds = None
     if not skip_inverter:
         print("    Step 3/3 — Frozen inverter attack on anonymized outputs …")
         inv_preds = run_inverter(anon_B, inverter, inverter_tok, batch_size, num_beams, device)
-        err_B     = entity_recovery_rate(inv_preds, originals)
-        print(f"    ERR (inverter recovery): {err_B:.4f}  ← lower = more robust")
+        both      = entity_recovery_rate(inv_preds, anon_B, entity_lists)
+        err_B, copy_B = both["inverter"]["recovered"] / 100, both["copy"]["recovered"] / 100
+        print(f"    Entities recovered   : {err_B:.4f}  (copying the anonymized text: {copy_B:.4f})")
     else:
         print("    Step 3/3 — [SKIPPED] (--skip_inverter flag set)")
 
@@ -568,6 +570,7 @@ def evaluate_combo(
         "part_B": {
             "description": "End-to-end live pipeline robustness",
             "ERR":         err_B,
+            "ERR_copy":    copy_B,
             "ELR":         elr_B,
             "BLEU4":       bleu4_B,
             "ROUGEL":      rouge_B,
@@ -620,8 +623,8 @@ def write_text_report(
         "  METRIC GUIDE",
         "    ELR  = Entity Leakage Rate — fraction of gold PII entities appearing",
         "           verbatim in anonymized output. Lower = better privacy.",
-        "    ERR  = Entity Recovery Rate — fraction of original tokens recovered by",
-        "           frozen BART inverter. Lower = better attack resistance.",
+        "    ERR  = Entity Recovery Rate — fraction of PII entities recovered by",
+        "           the frozen BART inverter. Read it next to the copy baseline.",
         "    BLEU-4 / ROUGE-L — n-gram / LCS overlap vs gold anonymized text.",
         "           Higher = output closer to expected anonymization.",
         "    Length Ratio — token length of output / token length of reference.",
@@ -637,7 +640,6 @@ def write_text_report(
         A, B = res["part_A"], res["part_B"]
         filler_id = COMBO1_HARDENED_HF_ID if combo_id == 1 else COMBO2_HARDENED_HF_ID
         inv_id    = COMBO1_INVERTER_ID    if combo_id == 1 else COMBO2_INVERTER_ID
-        b_err     = BASELINE_ERR_C1 if combo_id == 1 else BASELINE_ERR_C2
         b_elr     = BASELINE_ELR_C1 if combo_id == 1 else BASELINE_ELR_C2
 
         lines += [
@@ -674,11 +676,8 @@ def write_text_report(
         ]
 
         if B["ERR"] is not None:
-            lines.append(fmt_metric("ERR  (inverter attack)", B["ERR"],
-                                    baseline=b_err, lower_better=True))
-            delta_err = B["ERR"] - b_err
-            reduction = abs(delta_err) / b_err * 100
-            lines.append(f"    {'ERR reduction':28}: {reduction:.1f}%  ({b_err*100:.1f}% → {B['ERR']*100:.1f}%)")
+            lines.append(fmt_metric("ERR  (inverter attack)", B["ERR"]))
+            lines.append(fmt_metric("ERR  (copy the input)", B["ERR_copy"]))
         else:
             lines.append("    ERR (inverter attack)       : N/A  (--skip_inverter)")
 
@@ -728,7 +727,6 @@ def write_text_report(
             row("ELR ↓ (leakage, Part A)",    A1["ELR"], A2["ELR"], lower_better=True),
             "",
             "  Pre-hardening baselines (for reference):",
-            f"  {'ERR baseline':30} {'75.80%':>18} {'76.83%':>15}",
             f"  {'ELR baseline':30} {'2.50%':>18} {'1.33%':>15}",
         ]
 
@@ -880,8 +878,6 @@ def main():
             "combo2": COMBO2_HARDENED_HF_ID,
         },
         "baselines": {
-            "ERR_pre_hardening_combo1": BASELINE_ERR_C1,
-            "ERR_pre_hardening_combo2": BASELINE_ERR_C2,
             "ELR_pre_hardening_combo1": BASELINE_ELR_C1,
             "ELR_pre_hardening_combo2": BASELINE_ELR_C2,
         },
