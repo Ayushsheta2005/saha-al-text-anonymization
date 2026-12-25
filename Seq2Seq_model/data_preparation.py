@@ -154,5 +154,19 @@ def load_split(filepath: str) -> list[dict]:
     return data
 
 
+def prepare_from_benchmark(benchmark_dir, out_dir=DATA_SPLITS_DIR):
+    """Training files made from the benchmark's own split, so a retrained model
+    has seen none of the benchmark's test rows. The published models used
+    prepare_data(), a different shuffle: 2,766 of the 3,600 benchmark test rows
+    were in their training set."""
+    os.makedirs(out_dir, exist_ok=True)
+    for source, target in (("train", "train"), ("validation", "val"), ("test", "test")):
+        save_split(load_dataset(os.path.join(benchmark_dir, f"{source}.jsonl")), os.path.join(out_dir, f"{target}.jsonl"))
+
+
 if __name__ == "__main__":
-    prepare_data()
+    import sys
+    if sys.argv[1:2] == ["--from-benchmark"]:
+        prepare_from_benchmark(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "benchmark", "data"))
+    else:
+        prepare_data()

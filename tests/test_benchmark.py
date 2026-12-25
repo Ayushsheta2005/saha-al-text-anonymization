@@ -92,3 +92,12 @@ def test_entity_shapes():
                         "21/08/1946": "date", "4th August 1942": "date", "805 099 8045": "phone, ID or code", "Ann": "word",
                         "Ann Lee": "phrase"}.items():
         assert entity_shape(text) == shape, text
+
+
+def test_a_retrain_can_use_the_benchmark_split(tmp_path):
+    from model_split import _load_data_preparation
+    for i, name in enumerate(("train", "validation", "test")):
+        write(tmp_path / f"{name}.jsonl", [{**rec(i, f"text {i}"), "anonymized_text": "changed"}, rec(9, "unchanged")])
+    _load_data_preparation().prepare_from_benchmark(str(tmp_path), str(tmp_path / "out"))
+    rows = [json.loads(line) for line in open(tmp_path / "out" / "val.jsonl")]
+    assert [r["original_text"] for r in rows] == ["text 1"]

@@ -75,3 +75,14 @@ def test_pipeline_report_rejects_a_silent_attacker(monkeypatch):
     monkeypatch.setattr(ev, "run_inverter", lambda texts, *a: [""] * len(texts))
     with pytest.raises(RuntimeError, match="broken attacker"):
         run()
+
+
+def test_gpu_script_runs_on_a_tiny_model(monkeypatch, tiny_bart):
+    monkeypatch.syspath_prepend(str(ROOT / "adaptive_attack"))
+    import bart_gpu
+    names = [f"n{i}" for i in range(30)]
+    (tiny_bart / "p.jsonl").write_text("".join(json.dumps({"sentence": f"{n} met Bob", "probe_entity": n}) + "\n" for n in names))
+    bart_gpu.main(["--probes", str(tiny_bart / "p.jsonl"), "--victim", str(tiny_bart / "w.pt"), "--base", str(tiny_bart / "bart"),
+                   "--out", str(tiny_bart / "o"), "--device", "cpu", "--epochs", "1", "--batch", "8", "--beams", "1", "--max-len", "16"])
+    r = json.loads((tiny_bart / "o" / "results.json").read_text())
+    assert 0 < r["copy_attack"]["records"] == r["retrained_inverter"]["records"] < 30
