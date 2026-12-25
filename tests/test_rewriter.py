@@ -44,3 +44,21 @@ def test_cached_generation(setup):
         full, step = m.decode(y, m.encode(src, src != 0), src, src != 0), m.decode_steps(src, src != 0)
         cached = torch.stack([step(y[:, i]) for i in range(y.size(1))], 1)
     assert torch.allclose(full, cached, atol=1e-4)
+
+
+def test_probe_names_are_not_whole_tokens():
+    """The attacker's data must not shape the anonymizer's vocabulary."""
+    data = {"victim_train": [{"orig": f"call Ann about item {i}", "ref": f"call Eve about item {i}"} for i in range(200)],
+            "attack_train": [{"orig": "call Zornitsa today"}] * 500}
+    tok = R.victim_tokenizer(data, 400)
+    assert len(tok.encode("Ann").ids) == 1
+    assert len(tok.encode("Zornitsa").ids) > 3
+
+
+def test_no_sentence_or_held_out_name_is_shared():
+    import argparse
+    d = R.build_data(argparse.Namespace(seed=0, max_chars=200, victim_n=3000, attack_n=1000, test=200))
+    seen, new = ({r["ents"][0] for r in d[k]} for k in ("test_seen_names", "test_new_names"))
+    assert not seen & new
+    trained = " ".join(r["orig"] for k in ("victim_train", "attack_train") for r in d[k])
+    assert not any(n in trained for n in new)

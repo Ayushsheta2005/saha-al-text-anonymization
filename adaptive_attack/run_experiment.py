@@ -123,6 +123,14 @@ def make_tokenizer(texts, size):
     return t
 
 
+def victim_tokenizer(data, size):
+    """Built from the anonymizer's own training text only. Adding the attacker's
+    queries turns the probe names into whole tokens the anonymizer never
+    trained on, and it then copies them: 76% of seen names leaked, against 1%
+    of new ones, in a first run with that mistake."""
+    return make_tokenizer([t for r in data["victim_train"] for t in (r["orig"], r["ref"])], size)
+
+
 class Block(nn.Module):
     def __init__(self, d, heads, cross, drop):
         super().__init__()
@@ -407,8 +415,8 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--out", type=Path, default=HERE / "output")
     p.add_argument("--device", default="mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu")
-    p.add_argument("--victim-n", type=int, default=40000)
-    p.add_argument("--attack-n", type=int, default=24000)
+    p.add_argument("--victim-n", type=int, default=30000)
+    p.add_argument("--attack-n", type=int, default=16000)
     p.add_argument("--test", type=int, default=1000)
     p.add_argument("--max-chars", type=int, default=200)
     p.add_argument("--vocab", type=int, default=8000)
@@ -419,13 +427,13 @@ def main():
     p.add_argument("--lam", type=float, default=0.5)
     p.add_argument("--adv-lr", type=float, default=1e-4)
     p.add_argument("--adv-bs", type=int, default=24)
-    p.add_argument("--adv-steps", type=int, default=800)
+    p.add_argument("--adv-steps", type=int, default=400)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--stages", default="V0,A0,V1,A1", help="comma list, in order; add V0s,A0s for the random-sampling arm")
     a = p.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     data = build_data(a)
-    tok = make_tokenizer([t for r in data["victim_train"] for t in (r["orig"], r["ref"])] + [r["orig"] for r in data["attack_train"]], a.vocab)
+    tok = victim_tokenizer(data, a.vocab)
     P = Pairs(tok, a.device)
     log({k: len(v) for k, v in data.items()})
     q = [r["orig"] for r in data["attack_train"]]
